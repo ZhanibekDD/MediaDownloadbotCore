@@ -1,0 +1,12 @@
+# Исключаем лишнее, но оставляем tests для запуска в контейнере
+.git
+.gitignore
+.env
+.env.*
+__pycache__
+*.pyc
+.venv
+venv
+*.md
+.idea
+.DS_Store

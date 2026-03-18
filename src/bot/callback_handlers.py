@@ -30,7 +30,16 @@ from src.celery_app.tasks.video_download_worker import (
     download_twitter_video,
     download_instagram_video,
     download_vk_video,
-    download_pinterest_video
+    download_pinterest_video,
+    download_vimeo_video,
+    download_dailymotion_video,
+    download_facebook_video,
+    download_okru_video,
+    download_twitch_video,
+    download_kick_video,
+    download_rumble_video,
+    download_coub_video,
+    download_soundcloud_video,
 )
 
 router = Router(name=__name__)
@@ -187,6 +196,15 @@ async def handle_video(callback: CallbackQuery) -> AnswerCallbackQuery:
             "instagram": download_instagram_video,
             "vk": download_vk_video,
             "pinterest": download_pinterest_video,
+            "vimeo": download_vimeo_video,
+            "dailymotion": download_dailymotion_video,
+            "facebook": download_facebook_video,
+            "okru": download_okru_video,
+            "twitch": download_twitch_video,
+            "kick": download_kick_video,
+            "rumble": download_rumble_video,
+            "coub": download_coub_video,
+            "soundcloud": download_soundcloud_video,
         }
         task = task_map.get(service)
         if not task:
@@ -427,5 +445,8 @@ async def check_subscription_callback(callback: CallbackQuery):
         channels_list = "\n".join([f"• {ch['title']}" for ch in missing_subscriptions])
         text = MessageTemplates.SUBSCRIPTION_ERROR_MANY.format(channel_list=channels_list)
 
-    await callback.message.edit_text(text=text, reply_markup=reply_markup)
+    try:
+        await callback.message.edit_text(text=text, reply_markup=reply_markup)
+    except Exception:
+        pass
     await callback.answer(text=MessageTemplates.NOT_SUBSCRIPTION)

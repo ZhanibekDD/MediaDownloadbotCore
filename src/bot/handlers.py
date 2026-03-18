@@ -84,7 +84,11 @@ async def handle_start(message: Message, command: CommandObject) -> None:
         InputMediaPhoto(media="AgACAgIAAxkBAAKeL2lrf2LxLcJ3jvf6Ltpp8OXxBEogAAJFDWsb3a9hS1isoqXax2Y1AQADAgADeQADNgQ"),
     ]
 
-    await message.answer_media_group(media)
+    try:
+        await message.answer_media_group(media)
+    except Exception:
+        # file_id привязан к публичному api.telegram.org и не работает через локальный сервер
+        await message.answer(text=welcome_text, parse_mode="HTML")
 
 
 @router.message(F.text == "📤 Рассылка")
@@ -283,14 +287,34 @@ async def handle_products(message: Message) -> SendMessage:
 @router.message(Command("help"))
 async def handle_help(message: Message) -> SendMessage:
     """Показать расширенную справку."""
+    _PLATFORM_LABELS = {
+        "youtube":      "🎬 YouTube",
+        "rutube":       "📺 RuTube",
+        "instagram":    "📸 Instagram",
+        "tiktok":       "🎵 TikTok",
+        "twitter":      "🐦 X (Twitter)",
+        "reddit":       "👽 Reddit",
+        "vk":           "🇷🇺 VK",
+        "pinterest":    "📌 Pinterest",
+        "vimeo":        "🎞️ Vimeo",
+        "dailymotion":  "📡 Dailymotion",
+        "facebook":     "👥 Facebook",
+        "okru":         "🟠 OK.ru",
+        "twitch":       "🎮 Twitch",
+        "kick":         "🟩 Kick",
+        "rumble":       "🦁 Rumble",
+        "coub":         "♾️ Coub",
+        "soundcloud":   "🎧 SoundCloud",
+    }
+
     supported_services = []
     for service_type, domains in DomainMatcher.DOMAIN_PATTERNS.items():
-        domain_examples = ", ".join(domains[:3])
-        supported_services.append(
-            f"• <b>{service_type.value.upper()}</b> - {domain_examples}..."
-        )
+        key = service_type.value
+        label = _PLATFORM_LABELS.get(key, f"🌐 {key.upper()}")
+        domain_example = domains[0] if domains else key
+        supported_services.append(f"• {label} — <code>{domain_example}</code>")
 
-    tail_supported_services = chr(10).join(supported_services)
+    tail_supported_services = "\n".join(supported_services)
     help_text = MessageTemplates.HELP.format(tail_supported_services=tail_supported_services)
     await message.answer(text=help_text)
 

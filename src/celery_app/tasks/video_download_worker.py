@@ -1,6 +1,9 @@
 # src/celery_app/tasks/video_download_worker.py
+import asyncio
 import logging
 import json
+import threading
+import time as _time
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -30,6 +33,32 @@ from src.utils.video_thumbnail import make_video_thumbnail
 from src.utils.telegram_anim import send_waiting, send_error
 
 logger = logging.getLogger(__name__)
+
+
+# ─── Progress bar helpers ────────────────────────────────────────────
+
+def _fmt_bytes(b: int) -> str:
+    if b >= 1 << 30:
+        return f"{b / (1 << 30):.1f} ГБ"
+    if b >= 1 << 20:
+        return f"{b / (1 << 20):.1f} МБ"
+    if b >= 1 << 10:
+        return f"{b / (1 << 10):.1f} КБ"
+    return f"{b} Б"
+
+
+def _make_progress_caption(percent: float, downloaded: int, total: int, speed: float) -> str:
+    filled = max(0, min(20, round(percent / 5)))
+    bar = "█" * filled + "░" * (20 - filled)
+    text = (
+        f"⬇️ <b>Загрузка...</b>\n\n"
+        f"<code>[{bar}]</code>  <b>{percent:.1f}%</b>"
+    )
+    if total > 0:
+        text += f"\n📦 {_fmt_bytes(downloaded)} / {_fmt_bytes(total)}"
+    if speed > 0:
+        text += f"\n⚡️ {_fmt_bytes(int(speed))}/с"
+    return text
 
 
 # ─── Telegram API helpers (обход локального Bot API server) ──────────
@@ -152,6 +181,8 @@ async def async_download_video(
             )
             return
 
+        waiting_msg = None
+        progress_msg = None
         # Показать анимацию ожидания загрузки (load.mp4)
         waiting_msg = await send_waiting(
             chat_id=chat_id,
@@ -159,17 +190,78 @@ async def async_download_video(
             reply_to_message_id=message_id,
         )
 
-        async with ChatActionSender(
-            bot=bot,
+        # ── Прогресс-бар: отдельное текстовое сообщение (edit_message_text надёжнее) ──
+        progress_state = {
+            "percent": 0.0,
+            "downloaded": 0,
+            "total": 0,
+            "speed": 0.0,
+            "done": False,
+            "lock": threading.Lock(),
+        }
+
+        def _progress_callback(percent: float, downloaded: int, total: int, speed: float) -> None:
+            with progress_state["lock"]:
+                progress_state["percent"] = percent
+                progress_state["downloaded"] = downloaded
+                progress_state["total"] = total
+                progress_state["speed"] = float(speed or 0)
+                if percent >= 99.9:
+                    progress_state["done"] = True
+
+        # Отдельное сообщение для прогресса — edit_message_text работает стабильно
+        progress_msg = await bot.send_message(
             chat_id=chat_id,
-            action=ChatAction.RECORD_VIDEO,
-        ):
-            result = downloader.download_video(
+            text=_make_progress_caption(0.0, 0, 0, 0),
+            parse_mode="HTML",
+            reply_to_message_id=waiting_msg.message_id if waiting_msg else message_id,
+        )
+
+        async def _progress_updater() -> None:
+            last_pct = -1.0
+            while True:
+                await asyncio.sleep(1.5)
+                with progress_state["lock"]:
+                    pct = progress_state["percent"]
+                    d = progress_state["downloaded"]
+                    t = progress_state["total"]
+                    spd = progress_state["speed"]
+                    done = progress_state["done"]
+                # Обновляем при изменении ≥5% или при 100%
+                if pct >= 99.9 or abs(pct - last_pct) >= 5.0 or last_pct < 0:
+                    last_pct = pct
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=progress_msg.message_id,
+                            text=_make_progress_caption(pct, d, t, spd),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+                if done:
+                    break
+
+        loop = asyncio.get_event_loop()
+        updater_task = asyncio.create_task(_progress_updater())
+
+        result = await loop.run_in_executor(
+            None,
+            lambda: downloader.download_video(
                 url=url,
                 merge_audio=merge_audio,
                 video_format_id=video_id,
                 service=service,
-            )
+                on_progress=_progress_callback,
+            ),
+        )
+
+        with progress_state["lock"]:
+            progress_state["done"] = True
+        try:
+            await asyncio.wait_for(updater_task, timeout=3.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            updater_task.cancel()
 
         # ── YouTube через massbots — file_id через api.telegram.org ──
         if isinstance(result, YoutubeDownloadResult):
@@ -178,11 +270,12 @@ async def async_download_video(
                 logger.error(
                     f"[async_download_video] massbots error: {result.context}"
                 )
-                if waiting_msg:
-                    try:
-                        await bot.delete_message(chat_id=chat_id, message_id=waiting_msg.message_id)
-                    except Exception:
-                        pass
+                for m in (waiting_msg, progress_msg):
+                    if m:
+                        try:
+                            await bot.delete_message(chat_id=chat_id, message_id=m.message_id)
+                        except Exception:
+                            pass
                 await send_error(
                     chat_id=chat_id,
                     text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -231,21 +324,23 @@ async def async_download_video(
                         file_id=result.file_id,
                     )
                     # Удаляем ожидание ПОСЛЕ успешной отправки видео
-                    if waiting_msg:
-                        try:
-                            await bot.delete_message(chat_id=chat_id, message_id=waiting_msg.message_id)
-                        except Exception:
-                            pass
+                    for m in (waiting_msg, progress_msg):
+                        if m:
+                            try:
+                                await bot.delete_message(chat_id=chat_id, message_id=m.message_id)
+                            except Exception:
+                                pass
                     await send_vpn_ad(chat_id)
                 else:
                     logger.error(
                         f"[async_download_video] sendVideo response not ok: {resp}"
                     )
-                    if waiting_msg:
-                        try:
-                            await bot.delete_message(chat_id=chat_id, message_id=waiting_msg.message_id)
-                        except Exception:
-                            pass
+                    for m in (waiting_msg, progress_msg):
+                        if m:
+                            try:
+                                await bot.delete_message(chat_id=chat_id, message_id=m.message_id)
+                            except Exception:
+                                pass
                     await send_error(
                         chat_id=chat_id,
                         text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -255,11 +350,12 @@ async def async_download_video(
                     f"[async_download_video] sendVideo via api.telegram.org "
                     f"failed: {e}"
                 )
-                if waiting_msg:
-                    try:
-                        await bot.delete_message(chat_id=chat_id, message_id=waiting_msg.message_id)
-                    except Exception:
-                        pass
+                for m in (waiting_msg, progress_msg):
+                    if m:
+                        try:
+                            await bot.delete_message(chat_id=chat_id, message_id=m.message_id)
+                        except Exception:
+                            pass
                 await send_error(
                     chat_id=chat_id,
                     text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -276,7 +372,7 @@ async def async_download_video(
             media_info=info,
             chat_id=chat_id,
             service=service,
-            message_id=waiting_msg.message_id if waiting_msg else None,
+            message_ids=[waiting_msg.message_id, progress_msg.message_id] if waiting_msg and progress_msg else None,
         )
         logger.info(
             f"[async_download_video] Завершено: chat_id={chat_id}, "
@@ -285,6 +381,12 @@ async def async_download_video(
 
     except Exception as e:
         logger.exception(f"[async_download_video] Ошибка при скачивании видео: {e}")
+        for m in (waiting_msg, progress_msg):
+            if m:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=m.message_id)
+                except Exception:
+                    pass
         await send_error(
             chat_id=chat_id,
             text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -388,23 +490,24 @@ async def handle_download_result(
     height: int,
     chat_id: int,
     service: str,
-    message_id: int | None,
+    message_ids: list[int] | None,
     media_info: dict,
     result: AbstractResultModel,
 ):
     logger.info(f"[handle_download_result] chat_id={chat_id}, status={result.status}")
 
-    if result.status != "success":
-        # Удаляем ожидание при ошибке
-        if message_id:
+    async def _delete_waiting():
+        for mid in (message_ids or []):
             try:
-                await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                await bot.delete_message(chat_id=chat_id, message_id=mid)
             except Exception:
                 pass
-        await send_error(
-            chat_id=chat_id,
-            text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
-        )
+
+    if result.status != "success":
+        await _delete_waiting()
+        ctx = getattr(result, "context", None)
+        text = (ctx if ctx and len(str(ctx)) < 300 else MessageTemplates.DOWNLOAD_VIDEO_ERROR)
+        await send_error(chat_id=chat_id, text=text)
         return
 
     if (
@@ -413,11 +516,7 @@ async def handle_download_result(
         or not _is_nonempty_file(result.data.path)
     ):
         logger.error("[handle_download_result] success без файла")
-        if message_id:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=message_id)
-            except Exception:
-                pass
+        await _delete_waiting()
         await send_error(
             chat_id=chat_id,
             text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -500,22 +599,11 @@ async def handle_download_result(
                 await send_vpn_ad(chat_id)
                 logger.info("[handle_download_result] file_id сохранён в кэш")
 
-        # Удаляем сообщение ожидания
-        if message_id:
-            try:
-                await bot.delete_message(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                )
-            except Exception:
-                pass
+        # Удаляем сообщения ожидания и прогресса
+        await _delete_waiting()
     except Exception as e:
         logger.exception(f"[handle_download_result] Ошибка отправки: {e}")
-        if message_id:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=message_id)
-            except Exception:
-                pass
+        await _delete_waiting()
         await send_error(
             chat_id=chat_id,
             text=MessageTemplates.DOWNLOAD_VIDEO_ERROR,
@@ -676,3 +764,50 @@ def download_pinterest_video(
         message_id,
         merge_audio,
     )
+
+
+# ─── Новые платформы (generic yt-dlp queue) ─────────────────────────
+
+@celery_app.task(name="download_vimeo_video", queue="download_generic_queue")
+def download_vimeo_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("vimeo", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_dailymotion_video", queue="download_generic_queue")
+def download_dailymotion_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("dailymotion", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_facebook_video", queue="download_generic_queue")
+def download_facebook_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("facebook", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_okru_video", queue="download_generic_queue")
+def download_okru_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("okru", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_twitch_video", queue="download_generic_queue")
+def download_twitch_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("twitch", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_kick_video", queue="download_generic_queue")
+def download_kick_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("kick", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_rumble_video", queue="download_generic_queue")
+def download_rumble_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("rumble", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_coub_video", queue="download_generic_queue")
+def download_coub_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("coub", url, width, height, chat_id, video_id, message_id, merge_audio)
+
+
+@celery_app.task(name="download_soundcloud_video", queue="download_generic_queue")
+def download_soundcloud_video(url, width, height, chat_id, video_id, message_id, merge_audio):
+    _run_video_task("soundcloud", url, width, height, chat_id, video_id, message_id, merge_audio)

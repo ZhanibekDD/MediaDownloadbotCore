@@ -168,6 +168,8 @@ class Downloader:
             "cookiefile": str(self.cookies_path) if self.cookies_path else None,
             "max_filesize": 2 * 1024 * 1024 * 1024,  # Лимит 2 ГБ (в байтах)
             "nopart": False,
+            # Только web-клиент — избегаем n-challenge/Deno "Cannot read properties of undefined (reading 'origin')"
+            "extractor_args": {"youtube": {"player_client": ["web"]}},
         }
 
         # massbots SDK для YouTube
@@ -205,6 +207,10 @@ class Downloader:
             opts["proxy"] = self.rutube_proxy
         if service == "vk" and self.vk_cookies_path:
             opts["cookiefile"] = str(self.vk_cookies_path)
+        if service in ("reddit", "kick"):
+            opts["http_headers"] = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            }
         return opts
 
     def _looks_like_yt_bot_block(self, err: Exception) -> bool:
@@ -228,6 +234,19 @@ class Downloader:
         import re
         match = re.match(r"^(\d+)p$", str(format_str).strip())
         return int(match.group(1)) if match else None
+
+    @staticmethod
+    def _get_download_error_context(err: Exception, service: str) -> str:
+        s = str(err).lower()
+        if "404" in str(err) or "not found" in s:
+            return "Видео удалено или недоступно"
+        if "403" in str(err) or "blocked" in s or "forbidden" in s:
+            return "Доступ заблокирован. Попробуйте позже или используйте VPN."
+        if "only images" in s:
+            return "Доступны только превью (видео недоступно). Попробуйте позже или другую ссылку."
+        if "format is not available" in s or "requested format" in s:
+            return "Выбранное качество недоступно для этого видео. Попробуйте другое качество."
+        return f"Ошибка загрузки: {err}"
 
     @staticmethod
     def _extract_youtube_video_id(url: str) -> Optional[str]:
@@ -406,21 +425,107 @@ class Downloader:
         video_format_id: str,
         merge_audio: bool = False,
         service: str = None,
+        on_progress=None,
     ) -> Union[AbstractResultModel, YoutubeDownloadResult]:
         logger.info("download_video: url=%s fmt=%s service=%s", url, video_format_id, service)
 
-        # ── YouTube → massbots SDK ──
-        if service == "youtube" and self._massbots_enabled:
-            fallbacks = self._build_fallback_formats(video_format_id)
-            return self._youtube_download_via_sdk(url=url, format_str=video_format_id, fallback_formats=fallbacks)
+        # massbots для video отключён: file_id привязан к чужому боту и
+        # несовместим с локальным Telegram Bot API сервером.
+        # Все YouTube видео обрабатываются через yt-dlp и загружаются
+        # через локальный сервер (до 2 ГБ).
+        if False and service == "youtube" and self._massbots_enabled:
+            req_height = self._parse_height(video_format_id)
+            if req_height is None or req_height <= 1080:
+                fallbacks = self._build_fallback_formats(video_format_id)
+                return self._youtube_download_via_sdk(
+                    url=url, format_str=video_format_id, fallback_formats=fallbacks
+                )
+            logger.info(
+                "YouTube %s > 1080p — bypassing massbots, using yt-dlp directly",
+                video_format_id,
+            )
 
-        # ── Остальные → yt-dlp ──
+        # ── Остальные → yt-dlp  (+ YouTube 2K/4K) ──
         safe = self._generate_safe_filename(url, video_format_id)
-        file_path = self.output_path / f"{safe}.mp4"
+        file_ext = "mp3" if service == "soundcloud" else "mp4"
+        file_path = self.output_path / f"{safe}.{file_ext}"
+
+        if on_progress:
+            def _yt_progress_hook(d):
+                try:
+                    status = d.get("status")
+                    if status == "downloading":
+                        downloaded = d.get("downloaded_bytes") or 0
+                        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                        speed = d.get("speed") or 0
+                        frag_idx = d.get("fragment_index")
+                        frag_cnt = d.get("fragment_count")
+                        if total and total > 0:
+                            percent = min(99.0, downloaded / total * 100.0)
+                        elif frag_cnt and frag_cnt > 0 and frag_idx is not None:
+                            percent = min(99.0, (frag_idx + 1) / frag_cnt * 100.0)
+                        else:
+                            percent = 0.0 if not downloaded else 1.0
+                        on_progress(percent, downloaded, total, speed)
+                    elif status == "finished":
+                        on_progress(100.0, 0, 0, 0)
+                except Exception:
+                    pass
+        else:
+            _yt_progress_hook = None
+
+        if service == "youtube":
+            # yt-dlp для YouTube: приоритет H.264, fallback на любой формат
+            h = self._parse_height(video_format_id) or 2160
+            format_str = (
+                f"bestvideo[vcodec^=avc1][height<={h}]+bestaudio[ext=m4a]/"
+                f"bestvideo[vcodec^=avc1][height<={h}]+bestaudio/"
+                f"bestvideo[height<={h}]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={h}]+bestaudio/"
+                f"best[height<={h}]/bestvideo+bestaudio/best"
+            )
+            opts = self._yt_opts_for_service(service)
+            opts.update({"outtmpl": str(file_path), "format": format_str, "merge_output_format": "mp4"})
+            if _yt_progress_hook:
+                opts["progress_hooks"] = [_yt_progress_hook]
+            yt_fallbacks = [
+                format_str,
+                "bestvideo+bestaudio/best",
+                "best",  # последний fallback — любой доступный формат
+            ]
+            for yt_attempt, fmt in enumerate(yt_fallbacks):
+                try:
+                    opts["format"] = fmt
+                    with YoutubeDL(opts) as ydl:
+                        ydl.download([url])
+                    _assert_nonempty_file(file_path)
+                    logger.info("YouTube downloaded via yt-dlp: %s (attempt %d)", file_path, yt_attempt + 1)
+                    return AbstractResultModel(data=AbstractDataModel(url=url, path=str(file_path), is_video=True))
+                except DownloadError as e:
+                    err_lower = str(e).lower()
+                    is_format_error = "format is not available" in err_lower or "requested format" in err_lower
+                    if is_format_error and yt_attempt < len(yt_fallbacks) - 1:
+                        next_fmt = yt_fallbacks[yt_attempt + 1][:50]
+                        logger.warning("YouTube format failed (attempt %d), retry with %s: %s", yt_attempt + 1, next_fmt, e)
+                        continue
+                    if "only images" in err_lower:
+                        ctx = "YouTube отдаёт только превью (видео недоступно). Попробуйте позже или другую ссылку."
+                    else:
+                        ctx = self._get_download_error_context(e, "youtube")
+                    return AbstractResultModel(status="error", context=ctx,
+                                               code=AbstractErrorCodeModel.DOWNLOAD_ERROR, data=AbstractDataModel(url=url))
+                except Exception as e:
+                    err_lower = str(e).lower()
+                    is_format_error = "format" in err_lower and "not available" in err_lower
+                    if is_format_error and yt_attempt < len(yt_fallbacks) - 1:
+                        logger.warning("YouTube format failed (attempt %d), retry: %s", yt_attempt + 1, e)
+                        continue
+                    ctx = "YouTube отдаёт только превью." if "only images" in err_lower else self._get_download_error_context(e, "youtube")
+                    return AbstractResultModel(status="error", context=ctx,
+                                               code=AbstractErrorCodeModel.UNEXPECTED_ERROR, data=AbstractDataModel(url=url))
 
         if service == "instagram":
             format_str = "best[ext=mp4]/best"
-            # Downloader.py -> download_video()
         elif service == "pinterest":
             if video_format_id == "best":
                 format_str = "bestvideo[ext=mp4]+bestaudio/best[ext=mp4]/best"
@@ -429,13 +534,25 @@ class Downloader:
         elif service == "vk":
             format_str = video_format_id or "bestvideo[ext=mp4]+bestaudio/best[ext=mp4]/best"
         elif service == "reddit":
-            # Если передан конкретный ID (например dash-9),
-            # мы просим yt-dlp взять его И лучшее подходящее аудио
             if video_format_id and video_format_id != "best":
-                # Используем / для выбора альтернативы, если склейка невозможна
                 format_str = f"{video_format_id}+bestaudio/bestvideo+bestaudio/best"
             else:
                 format_str = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+        elif service in ("vimeo", "dailymotion", "facebook", "okru",
+                         "twitch", "kick", "rumble", "coub"):
+            # Для обобщённых платформ: сначала пробуем конкретный format_id,
+            # если не получается — падаем на лучшее качество с аудио
+            if video_format_id and video_format_id not in ("best", "bestvideo"):
+                format_str = (
+                    f"{video_format_id}+bestaudio/"
+                    f"bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+                    f"bestvideo+bestaudio/best[ext=mp4]/best"
+                )
+            else:
+                format_str = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        elif service == "soundcloud":
+            # SoundCloud — только аудио, но если попал сюда (edge-case) — берём best
+            format_str = "bestaudio/best"
         else:
             format_str = video_format_id
 
@@ -443,15 +560,21 @@ class Downloader:
             format_str = f"{format_str}+bestaudio/best"
 
         opts = self._yt_opts_for_service(service)
-        opts.update({"outtmpl": str(file_path), "format": format_str, "merge_output_format": "mp4"})
+        # SoundCloud и другие аудио-сервисы не поддерживают merge_output_format=mp4
+        merge_fmt = "mp3" if service == "soundcloud" else "mp4"
+        opts.update({"outtmpl": str(file_path), "format": format_str, "merge_output_format": merge_fmt})
+        if _yt_progress_hook:
+            opts["progress_hooks"] = [_yt_progress_hook]
 
-        for attempt in (1, 2):
+        # Fallback при "format is not available" — для Coub, Kick, Reddit и др.
+        fallback_fmt = "bestvideo+bestaudio/best" if service != "soundcloud" else "bestaudio/best"
+        for attempt, fmt in enumerate([format_str, fallback_fmt]):
             try:
+                opts["format"] = fmt
                 with YoutubeDL(opts) as ydl:
                     ydl.download([url])
                 _assert_nonempty_file(file_path)
-                # Перекодируем в H.264 если нужно (HEVC/VP9 не играет на мобильном Telegram)
-                if service in ("instagram", "tiktok", "vk"):
+                if service in ("instagram", "tiktok", "vk", "facebook", "coub", "kick", "rumble"):
                     _ensure_h264(file_path)
                 return AbstractResultModel(data=AbstractDataModel(url=url, path=str(file_path), is_video=True))
             except DownloadError as e:
@@ -459,10 +582,19 @@ class Downloader:
                     if self.rutube_proxy and opts.get("proxy") != self.rutube_proxy:
                         opts["proxy"] = self.rutube_proxy
                         continue
-                return AbstractResultModel(status="error", context=f"Ошибка загрузки: {e}",
+                err_lower = str(e).lower()
+                if attempt == 0 and ("format is not available" in err_lower or "requested format" in err_lower):
+                    logger.warning("%s format failed, retry with %s: %s", service, fallback_fmt[:30], e)
+                    continue
+                ctx = self._get_download_error_context(e, service)
+                return AbstractResultModel(status="error", context=ctx,
                                            code=AbstractErrorCodeModel.DOWNLOAD_ERROR, data=AbstractDataModel(url=url))
             except Exception as e:
-                return AbstractResultModel(status="error", context=f"Неожиданная ошибка: {e}",
+                err_lower = str(e).lower()
+                if attempt == 0 and "format" in err_lower and "not available" in err_lower:
+                    continue
+                ctx = self._get_download_error_context(e, service)
+                return AbstractResultModel(status="error", context=ctx,
                                            code=AbstractErrorCodeModel.UNEXPECTED_ERROR, data=AbstractDataModel(url=url))
 
         return AbstractResultModel(status="error", context="Исчерпаны попытки",
@@ -475,11 +607,14 @@ class Downloader:
         url: str,
         audio_format_id: str,
         service: str = None,
+        on_progress=None,
     ) -> Union[AbstractResultModel, YoutubeDownloadResult]:
         logger.info("download_audio: url=%s fmt=%s service=%s", url, audio_format_id, service)
 
-        # ── YouTube → massbots SDK → скачать видео → ffmpeg mp3 ──
-        if service == "youtube" and self._massbots_enabled:
+        # massbots для аудио отключён: file_id привязан к чужому боту,
+        # getFile с нашим токеном возвращает "wrong file identifier".
+        # Всё аудио идёт напрямую через yt-dlp.
+        if False and service == "youtube" and self._massbots_enabled:
             # 1. Получаем file_id через massbots (минимальный формат)
             sdk_result = self._youtube_download_via_sdk(
                 url=url,
@@ -511,12 +646,38 @@ class Downloader:
         mp3_path = self.output_path / f"{safe}.mp3"
         format_str = "bestaudio/best" if audio_format_id in ("bestaudio", "music", "", None) else str(audio_format_id)
 
+        if on_progress:
+            def _yt_audio_progress_hook(d):
+                try:
+                    status = d.get("status")
+                    if status == "downloading":
+                        downloaded = d.get("downloaded_bytes") or 0
+                        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                        speed = d.get("speed") or 0
+                        frag_idx = d.get("fragment_index")
+                        frag_cnt = d.get("fragment_count")
+                        if total and total > 0:
+                            percent = min(99.0, downloaded / total * 100.0)
+                        elif frag_cnt and frag_cnt > 0 and frag_idx is not None:
+                            percent = min(99.0, (frag_idx + 1) / frag_cnt * 100.0)
+                        else:
+                            percent = 0.0 if not downloaded else 1.0
+                        on_progress(percent, downloaded, total, speed)
+                    elif status == "finished":
+                        on_progress(100.0, 0, 0, 0)
+                except Exception:
+                    pass
+        else:
+            _yt_audio_progress_hook = None
+
         opts = self._yt_opts_for_service(service)
         opts.update({
             "outtmpl": str(self.output_path / f"{safe}.%(ext)s"),
             "format": format_str,
             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
         })
+        if _yt_audio_progress_hook:
+            opts["progress_hooks"] = [_yt_audio_progress_hook]
 
         for attempt in (1, 2):
             try:
